@@ -65,7 +65,9 @@ endif (USE_DOUBLE_PRECISION)
 # with AVX2 and POPCNT (Intel Haswell / AMD Excavator or newer).
 OPTION(USE_AVX2 "Use AVX2 in the neighborhood query (single precision only)" OFF)
 if (USE_AVX2)
-	if (USE_DOUBLE_PRECISION)
+	if (APPLE)
+		message(WARNING "USE_AVX2 is not supported on macOS. The scalar code is used.")
+	elseif (USE_DOUBLE_PRECISION)
 		message(WARNING "USE_AVX2 is only supported in single precision. "
 			"Set USE_DOUBLE_PRECISION=OFF to use it. The scalar code is used.")
 	else()
