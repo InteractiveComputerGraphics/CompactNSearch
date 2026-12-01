@@ -51,6 +51,11 @@ struct HashKey
 	int k[3];
 };
 
+/**
+* One cell of the spatial grid.
+* The cells are stored in NeighborhoodSearch::m_entries; the hash map
+* NeighborhoodSearch::m_map maps the key of a cell to its index in that array.
+*/
 struct HashEntry
 {
 	HashEntry() : n_searching_points(0u)
@@ -58,9 +63,9 @@ struct HashEntry
 		indices.reserve(INITIAL_NUMBER_OF_INDICES);
 	}
 
-	HashEntry(PointID const& id) : n_searching_points(0u)
+	/** Creates an empty cell with the given grid coordinates. */
+	explicit HashEntry(HashKey const& k) : key(k), n_searching_points(0u)
 	{
-		add(id);
 	}
 
 	void add(PointID const& id)
@@ -68,11 +73,17 @@ struct HashEntry
 		indices.push_back(id);
 	}
 
+	/** Removes a point from the cell. The order of the points in a cell is irrelevant, so
+	* the point is overwritten by the last one and the vector is shortened by one. This
+	* avoids shifting all following elements. */
 	void erase(PointID const& id)
 	{
 		auto it = std::find(indices.begin(), indices.end(), id);
 		if (it != indices.end())
-			indices.erase(it);
+		{
+			*it = indices.back();
+			indices.pop_back();
+		}
 	}
 
 	unsigned int n_indices() const
@@ -80,7 +91,14 @@ struct HashEntry
 		return static_cast<unsigned int>(indices.size());
 	}
 
+	/** Grid coordinates of the cell. Stored here so that the cells can be processed
+	* without iterating over the hash map, and so that the map entry of a cell can be
+	* found when the cell is moved in m_entries (see erase_empty_entries()). */
+	HashKey key;
+	/** Points inside the cell (in no particular order). */
 	std::vector<PointID> indices;
+	/** Number of points in this cell whose point set searches for neighbors. Cells with
+	* zero searching points are skipped by the search. */
 	unsigned int n_searching_points;
 };
 

@@ -6,7 +6,7 @@
 
 The library was used to generate all results of the SPH-based fluid simulations presented by Bender and Koschier in [BK15, BK16].
 
-**Author**: Dan Koschier, **License**: MIT
+**Authors**: Dan Koschier, Jan Bender, **License**: MIT
 
 ## Libraries using CompactNSearch
 * [PBD] - A C++ library for physically-based simulation of rigid bodies, deformables, cloth and fluids using Position-Based Dynamics
@@ -17,7 +17,7 @@ The library was used to generate all results of the SPH-based fluid simulations 
 ## Build Instructions
 
 This project is based on [CMake](https://cmake.org/). Simply generate project, Makefiles, etc. using [CMake](https://cmake.org/) and compile the project with the compiler of your choice. The code was tested with the following configurations:
-- Windows 10 64-bit, CMake 3.7, Visual Studio 2015
+- Windows 11 64-bit, CMake 4.0.3, Visual Studio 2022
 - Debian 8 64-bit, CMake 3.7, GCC 4.9.2.
 
 ## Usage

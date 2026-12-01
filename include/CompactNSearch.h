@@ -205,9 +205,18 @@ public:
 
 private:
 
+	/** Builds the grid (hash map and cells) from scratch. */
 	void init();
+	/** Inserts a point into the cell with the given key; creates the cell if necessary. */
+	void add_to_cell(HashKey const& key, PointID const& id, bool searching);
+	/** Removes a point from the cell with the given key; returns the index of the cell. */
+	unsigned int remove_from_cell(HashKey const& key, PointID const& id, bool searching);
+	/** Moves all points that changed their cell; collects cells that became empty. */
 	void update_hash_table(std::vector<unsigned int>& to_delete);
-	void erase_empty_entries(std::vector<unsigned int> const& to_delete);
+	/** Removes the listed empty cells (swap with the last cell, then pop). The list is
+	* sorted and de-duplicated by the function itself. */
+	void erase_empty_entries(std::vector<unsigned int>& to_delete);
+	/** Neighborhood search for all points of all point sets (lock-free "gather"). */
 	void query();
 	void query(unsigned int point_set_id, unsigned int point_index, std::vector<std::vector<unsigned int>> &neighbors);
 	void query(Real const* xa, std::vector<std::vector<unsigned int>> &neighbors);
@@ -222,8 +231,20 @@ private:
 
 	Real m_inv_cell_size;
 	Real m_r2;
+	// Spatial grid: m_entries holds all cells, m_map maps the key of a cell to its index
+	// in m_entries. The order of the cells in m_entries is arbitrary and changes when
+	// empty cells are erased.
 	std::unordered_map<HashKey, unsigned int, SpatialHasher> m_map;
 	std::vector<HashEntry> m_entries;
+
+	// Copies of the point ids and positions, ordered by cell, rebuilt in each query():
+	//   points of cell e occupy the slots m_cell_start[e] ... m_cell_start[e+1]-1,
+	//   m_cell_ids[s] is the id and m_cell_x[3*s .. 3*s+2] the position of slot s.
+	// They are members (not local variables) so that their memory is reused between
+	// queries.
+	std::vector<unsigned int> m_cell_start;
+	std::vector<PointID> m_cell_ids;
+	std::vector<Real> m_cell_x;
 
 	bool m_erase_empty_cells;
 	bool m_initialized;

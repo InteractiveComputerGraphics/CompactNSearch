@@ -57,8 +57,26 @@ install(TARGETS CompactNSearch
 	
 OPTION(USE_DOUBLE_PRECISION "Use double precision"	ON)
 if (USE_DOUBLE_PRECISION)
-	add_definitions( -DUSE_DOUBLE)	
-endif (USE_DOUBLE_PRECISION)	
+	add_definitions( -DUSE_DOUBLE)
+endif (USE_DOUBLE_PRECISION)
+
+# AVX2 version of the distance test in the neighborhood query. It is only available
+# in single precision (USE_DOUBLE_PRECISION=OFF). The library then requires a CPU
+# with AVX2 and POPCNT (Intel Haswell / AMD Excavator or newer).
+OPTION(USE_AVX2 "Use AVX2 in the neighborhood query (single precision only)" OFF)
+if (USE_AVX2)
+	if (USE_DOUBLE_PRECISION)
+		message(WARNING "USE_AVX2 is only supported in single precision. "
+			"Set USE_DOUBLE_PRECISION=OFF to use it. The scalar code is used.")
+	else()
+		target_compile_definitions(CompactNSearch PRIVATE USE_AVX2)
+		if (MSVC)
+			target_compile_options(CompactNSearch PRIVATE /arch:AVX2)
+		else()
+			target_compile_options(CompactNSearch PRIVATE -mavx2 -mpopcnt)
+		endif()
+	endif()
+endif (USE_AVX2)
 
 if(WIN32)
 	add_definitions( -D_SILENCE_STDEXT_ARR_ITERS_DEPRECATION_WARNING)

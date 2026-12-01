@@ -41,12 +41,6 @@ public:
 
 		m_sort_table = other.m_sort_table;
 
-		m_locks.resize(other.m_locks.size());
-		for (unsigned int i = 0; i < other.m_locks.size(); ++i)
-		{
-			m_locks[i].resize(other.m_locks[i].size());
-		}
-
 		return *this;
 	}
 
@@ -115,7 +109,7 @@ private:
 
 	friend NeighborhoodSearch;
 	PointSet(Real const* x, std::size_t n, bool dynamic, void *user_data = nullptr)
-		: m_x(x), m_n(n), m_dynamic(dynamic), m_user_data(user_data), m_neighbors(n)
+		: m_x(x), m_n(n), m_dynamic(dynamic), m_user_data(user_data)
 		, m_keys(n, {
 		std::numeric_limits<int>::lowest(),
 		std::numeric_limits<int>::lowest(),
@@ -136,7 +130,10 @@ private:
 			std::numeric_limits<int>::lowest(),
 			std::numeric_limits<int>::lowest(),
 			std::numeric_limits<int>::lowest() });
-		m_neighbors.resize(n);
+		// The outer index of m_neighbors is the point set, the per-point lists are
+		// resized in NeighborhoodSearch::query().
+		for (auto& n_ : m_neighbors)
+			n_.resize(n);
 	}
 
 	Real const* point(unsigned int i) const { return &m_x[3*i]; }
@@ -148,10 +145,13 @@ private:
 	bool m_dynamic;
 	void *m_user_data;
 
+	// m_neighbors[j][i] = indices of the neighbors of point i (of this set) in point set j.
+	// The outer size is the number of point sets, the inner size the number of points.
 	std::vector<std::vector<std::vector<unsigned int>>> m_neighbors;
 
+	// Cell of each point in the current (m_keys) and the previous (m_old_keys) update.
+	// Points whose two keys differ have to be moved to another cell.
 	std::vector<HashKey> m_keys, m_old_keys;
-	std::vector<std::vector<Spinlock>> m_locks;
 	std::vector<unsigned int> m_sort_table;
 };
 
