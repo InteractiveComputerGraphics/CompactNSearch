@@ -239,9 +239,9 @@ private:
 
 	// Copies of the point ids and positions, ordered by cell, rebuilt in each query():
 	//   points of cell e occupy the slots m_cell_start[e] ... m_cell_start[e+1]-1,
-	//   m_cell_ids[s] is the id and m_cell_x[3*s .. 3*s+2] the position of slot s.
-	// They are members (not local variables) so that their memory is reused between
-	// queries.
+	//   m_cell_ids[s] is the id and m_cell_x holds padded SoA coordinates (x, y, z)
+	//   for slot s. They are members (not local variables) so that their memory is
+	//   reused between queries.
 	std::vector<unsigned int> m_cell_start;
 	std::vector<PointID> m_cell_ids;
 	std::vector<Real> m_cell_x;
