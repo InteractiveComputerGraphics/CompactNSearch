@@ -6,16 +6,26 @@
 #include <numeric>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <algorithm>
 #include <functional>
 
-// Optional AVX2 version of the distance test in query() (CMake option USE_AVX2).
-// It is only available in single precision: there, 8 candidates are tested per
-// instruction, which makes the query about 1.45x faster than the scalar loop.
-#if defined(USE_AVX2) && !defined(USE_DOUBLE)
-#define CNS_AVX2_FLOAT
+// AVX2 distance filter in query():
+//   - Static (USE_AVX2): compiled directly with -mavx2 -mpopcnt / /arch:AVX2 for both
+//     single and double precision.
+//   - Runtime (x86-64 GCC/Clang, non-macOS, when USE_AVX2 is OFF): compiled with
+//     __attribute__((target("avx2,popcnt"))) and selected once per query() via
+//     __builtin_cpu_supports(), falling back to the exact scalar loop on older CPUs.
+#if defined(USE_AVX2)
+#define CNS_AVX2_STATIC 1
 #include <immintrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__APPLE__)
+#define CNS_AVX2_RUNTIME 1
+#include <immintrin.h>
+#endif
+
+#if defined(CNS_AVX2_STATIC) || defined(CNS_AVX2_RUNTIME)
 namespace
 {
 // compress_lut[m] lists the positions of the set bits of the 4-bit mask m, packed to
@@ -81,6 +91,157 @@ z_value(HashKey const& key)
 									  (std::numeric_limits<int>::lowest() + 1))
 	);
 }
+
+// Minimum number of searching points in a cell to amortize packing the 3x3x3
+// neighbor cells into one contiguous L1-resident SoA block.
+static unsigned int const CELL_PACK_MIN_SEARCHING_POINTS = 4u;
+
+// Scalar SoA distance filter without data-dependent branches.
+// Non-FMA products and sums match the AVX2 paths bit-for-bit under -ffp-contract=off.
+inline unsigned int
+search_cell_scalar(
+	Real const* cx, Real const* cy, Real const* cz,
+	unsigned int b_begin, unsigned int b_end,
+	Real xa0, Real xa1, Real xa2, Real r2,
+	unsigned int* hits)
+{
+	unsigned int n_hits = 0;
+	for (unsigned int b = b_begin; b < b_end; b++)
+	{
+		Real tmp = xa0 - cx[b];
+		Real l2 = tmp * tmp;
+		tmp = xa1 - cy[b];
+		l2 += tmp * tmp;
+		tmp = xa2 - cz[b];
+		l2 += tmp * tmp;
+
+		hits[n_hits] = b;
+		n_hits += static_cast<unsigned int>(l2 < r2);
+	}
+	return n_hits;
+}
+
+#if defined(CNS_AVX2_STATIC) || defined(CNS_AVX2_RUNTIME)
+#if defined(CNS_AVX2_RUNTIME)
+#define CNS_AVX2_TARGET __attribute__((target("avx2,popcnt")))
+#else
+#define CNS_AVX2_TARGET
+#endif
+
+#if defined(USE_DOUBLE)
+// AVX2 double-precision distance filter: tests 8 candidates per main-loop iteration
+// (2 x 4-lane __m256d) with explicit non-FMA arithmetic and branchless LUT compaction.
+// Expects cx, cy, cz and hits to be padded by at least 8 elements past b_end.
+CNS_AVX2_TARGET
+unsigned int
+search_cell_avx2(
+	double const* cx, double const* cy, double const* cz,
+	unsigned int b_begin, unsigned int b_end,
+	double xa0, double xa1, double xa2, double r2,
+	unsigned int* hits)
+{
+	__m256d const ax = _mm256_set1_pd(xa0);
+	__m256d const ay = _mm256_set1_pd(xa1);
+	__m256d const az = _mm256_set1_pd(xa2);
+	__m256d const vr2 = _mm256_set1_pd(r2);
+	unsigned int n_hits = 0;
+	unsigned int b = b_begin;
+
+	for (; b + 8 <= b_end; b += 8)
+	{
+		__m256d const dx0 = _mm256_sub_pd(ax, _mm256_loadu_pd(cx + b));
+		__m256d const dy0 = _mm256_sub_pd(ay, _mm256_loadu_pd(cy + b));
+		__m256d const dz0 = _mm256_sub_pd(az, _mm256_loadu_pd(cz + b));
+		__m256d l2_0 = _mm256_mul_pd(dx0, dx0);
+		l2_0 = _mm256_add_pd(l2_0, _mm256_mul_pd(dy0, dy0));
+		l2_0 = _mm256_add_pd(l2_0, _mm256_mul_pd(dz0, dz0));
+		int const m0 = _mm256_movemask_pd(_mm256_cmp_pd(l2_0, vr2, _CMP_LT_OQ));
+
+		__m256d const dx1 = _mm256_sub_pd(ax, _mm256_loadu_pd(cx + b + 4));
+		__m256d const dy1 = _mm256_sub_pd(ay, _mm256_loadu_pd(cy + b + 4));
+		__m256d const dz1 = _mm256_sub_pd(az, _mm256_loadu_pd(cz + b + 4));
+		__m256d l2_1 = _mm256_mul_pd(dx1, dx1);
+		l2_1 = _mm256_add_pd(l2_1, _mm256_mul_pd(dy1, dy1));
+		l2_1 = _mm256_add_pd(l2_1, _mm256_mul_pd(dz1, dz1));
+		int const m1 = _mm256_movemask_pd(_mm256_cmp_pd(l2_1, vr2, _CMP_LT_OQ));
+
+		__m128i idx0 = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b)),
+			_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[m0])));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx0);
+		n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(m0)));
+
+		__m128i idx1 = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b + 4)),
+			_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[m1])));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx1);
+		n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(m1)));
+	}
+	for (; b < b_end; b += 4)
+	{
+		__m256d const dx = _mm256_sub_pd(ax, _mm256_loadu_pd(cx + b));
+		__m256d const dy = _mm256_sub_pd(ay, _mm256_loadu_pd(cy + b));
+		__m256d const dz = _mm256_sub_pd(az, _mm256_loadu_pd(cz + b));
+		__m256d l2 = _mm256_mul_pd(dx, dx);
+		l2 = _mm256_add_pd(l2, _mm256_mul_pd(dy, dy));
+		l2 = _mm256_add_pd(l2, _mm256_mul_pd(dz, dz));
+		int m = _mm256_movemask_pd(_mm256_cmp_pd(l2, vr2, _CMP_LT_OQ));
+		unsigned int const rest = b_end - b;
+		if (rest < 4)
+			m &= (1 << rest) - 1;
+
+		__m128i idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b)),
+			_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[m])));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
+		n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(m)));
+	}
+	return n_hits;
+}
+#else
+// AVX2 single-precision distance filter: tests 8 candidates per iteration with
+// explicit non-FMA arithmetic and branchless LUT compaction.
+// Expects cx, cy, cz and hits to be padded by at least 8 elements past b_end.
+CNS_AVX2_TARGET
+unsigned int
+search_cell_avx2(
+	float const* cx, float const* cy, float const* cz,
+	unsigned int b_begin, unsigned int b_end,
+	float xa0, float xa1, float xa2, float r2,
+	unsigned int* hits)
+{
+	__m256 const ax = _mm256_set1_ps(xa0);
+	__m256 const ay = _mm256_set1_ps(xa1);
+	__m256 const az = _mm256_set1_ps(xa2);
+	__m256 const vr2 = _mm256_set1_ps(r2);
+	unsigned int n_hits = 0;
+
+	for (unsigned int b = b_begin; b < b_end; b += 8)
+	{
+		__m256 const dx = _mm256_sub_ps(ax, _mm256_loadu_ps(cx + b));
+		__m256 const dy = _mm256_sub_ps(ay, _mm256_loadu_ps(cy + b));
+		__m256 const dz = _mm256_sub_ps(az, _mm256_loadu_ps(cz + b));
+		__m256 l2 = _mm256_mul_ps(dx, dx);
+		l2 = _mm256_add_ps(l2, _mm256_mul_ps(dy, dy));
+		l2 = _mm256_add_ps(l2, _mm256_mul_ps(dz, dz));
+		int m = _mm256_movemask_ps(_mm256_cmp_ps(l2, vr2, _CMP_LT_OQ));
+		unsigned int const rest = b_end - b;
+		if (rest < 8)
+			m &= (1 << rest) - 1;
+
+		int const lo = m & 15, hi = m >> 4;
+		__m128i idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b)),
+			_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[lo])));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
+		n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(lo)));
+
+		idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b + 4)),
+			_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[hi])));
+		_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
+		n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(hi)));
+	}
+	return n_hits;
+}
+#endif
+#undef CNS_AVX2_TARGET
+#endif
 }
 
 
@@ -507,17 +668,12 @@ NeighborhoodSearch::query()
 	}
 	unsigned int const n_total = m_cell_start[n_entries];
 	m_cell_ids.resize(n_total);
-#ifdef CNS_AVX2_FLOAT
-	// AVX2: structure-of-arrays layout, i.e. all x, then all y, then all z coordinates,
-	// so that 8 consecutive candidates can be loaded with one instruction:
-	//   m_cell_x[s], m_cell_x[stride + s], m_cell_x[2*stride + s] : position of slot s
-	// Each array is padded by 8 entries, since the last iteration of the AVX loop may
-	// read up to 7 slots past the end of a cell (the results are masked out).
+
+	// Structure-of-arrays layout (all x, then all y, then all z coordinates) padded
+	// by 8 entries per axis so SIMD loads on the tail of any cell stay in bounds and
+	// per-cell neighborhood packing can copy each axis with contiguous memcpy calls.
 	std::size_t const stride = static_cast<std::size_t>(n_total) + 8;
 	m_cell_x.resize(3 * stride);
-#else
-	m_cell_x.resize(3 * static_cast<std::size_t>(n_total));
-#endif
 
 	// 3b) Fill the buffers (parallel over cells; each cell writes only its own slots).
 #pragma omp parallel for schedule(static)
@@ -529,18 +685,11 @@ NeighborhoodSearch::query()
 		{
 			PointID const& id = entry.indices[k];
 			Real const* x = positions[id.point_set_id] + 3 * id.point_id;
-#ifdef CNS_AVX2_FLOAT
-			std::size_t const s = start + k;
+			std::size_t const s = static_cast<std::size_t>(start) + k;
 			m_cell_x[s] = x[0];
 			m_cell_x[stride + s] = x[1];
 			m_cell_x[2 * stride + s] = x[2];
-#else
-			Real* y = &m_cell_x[3 * static_cast<std::size_t>(start + k)];
-			y[0] = x[0];
-			y[1] = x[1];
-			y[2] = x[2];
-#endif
-			m_cell_ids[start + k] = id;
+			m_cell_ids[s] = id;
 		}
 	}
 
@@ -548,25 +697,26 @@ NeighborhoodSearch::query()
 	Real const r2 = m_r2;
 	unsigned int const* cell_start = m_cell_start.data();
 	PointID const* cell_ids = m_cell_ids.data();
-#ifdef CNS_AVX2_FLOAT
 	Real const* cx = m_cell_x.data();
 	Real const* cy = cx + stride;
 	Real const* cz = cy + stride;
-	__m256 const vr2 = _mm256_set1_ps(r2);
-	unsigned int const hits_padding = 8;  // the AVX loop writes up to 8 entries past n_hits
-#else
-	Real const* cell_x = m_cell_x.data();
-	unsigned int const hits_padding = 0;
+	unsigned int const hits_padding = 8;
+
+#if defined(CNS_AVX2_RUNTIME)
+	bool const use_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt");
 #endif
 
 #pragma omp parallel
 	{
 		// Per-thread data:
 		//   cells: indices of the (at most 27) non-empty cells around the current cell
-		//   hits:  slots of the candidates within the search radius (see below)
+		//   hits:  slots of the candidates within the search radius
+		//   blk_*: contiguous L1-resident copy of all candidates in the 3x3x3 block
+		//          around cell e, populated once per cell when amortized across points
 		std::array<unsigned int, 27> cells;
 		std::vector<unsigned int> hits_buffer(max_cell_size + hits_padding);
-		unsigned int* hits = hits_buffer.data();
+		std::vector<Real> blk_x, blk_y, blk_z;
+		std::vector<PointID> blk_ids;
 
 		// Dynamic scheduling, since the number of points per cell varies strongly
 		// (e.g. dense interior vs. sparse surface of a fluid).
@@ -584,21 +734,64 @@ NeighborhoodSearch::query()
 			//     is safe for concurrent threads.
 			HashKey const& key = entry.key;
 			unsigned int n_cells = 0;
+			unsigned int self_cell_idx = 0;
+			unsigned int total_cands = 0;
 			for (int dj = -1; dj <= 1; dj++)
 			for (int dk = -1; dk <= 1; dk++)
 			for (int dl = -1; dl <= 1; dl++)
 			{
 				if (dj == 0 && dk == 0 && dl == 0)
 				{
+					self_cell_idx = n_cells;
 					cells[n_cells++] = static_cast<unsigned int>(e);
+					total_cands += cell_start[e + 1] - cell_start[e];
 					continue;
 				}
 				auto it = m_map.find({ key.k[0] + dj, key.k[1] + dk, key.k[2] + dl });
 				if (it != m_map.end() && !m_entries[it->second].indices.empty())
-					cells[n_cells++] = it->second;
+				{
+					unsigned int const cid = it->second;
+					cells[n_cells++] = cid;
+					total_cands += cell_start[cid + 1] - cell_start[cid];
+				}
 			}
 
-			// 4b) For every point a of this cell, test all points b of the collected cells.
+			// When a cell has enough searching points and multiple neighbor cells,
+			// gather the 3x3x3 candidate block once into contiguous per-thread SoA
+			// buffers. Every point in cell e then runs a single contiguous distance
+			// scan and hit-append loop instead of up to 27 short scattered loops.
+			bool const use_pack = (entry.n_searching_points >= CELL_PACK_MIN_SEARCHING_POINTS) && (n_cells > 1u);
+			unsigned int self_offset = 0;
+			if (use_pack)
+			{
+				std::size_t const needed = static_cast<std::size_t>(total_cands) + hits_padding;
+				if (blk_x.size() < needed)
+				{
+					blk_x.resize(needed);
+					blk_y.resize(needed);
+					blk_z.resize(needed);
+					blk_ids.resize(total_cands);
+				}
+				if (hits_buffer.size() < needed)
+					hits_buffer.resize(needed);
+
+				unsigned int off = 0;
+				for (unsigned int c = 0; c < n_cells; c++)
+				{
+					if (c == self_cell_idx)
+						self_offset = off;
+					unsigned int const b_begin = cell_start[cells[c]];
+					unsigned int const cnt = cell_start[cells[c] + 1] - b_begin;
+					std::memcpy(blk_x.data() + off, cx + b_begin, cnt * sizeof(Real));
+					std::memcpy(blk_y.data() + off, cy + b_begin, cnt * sizeof(Real));
+					std::memcpy(blk_z.data() + off, cz + b_begin, cnt * sizeof(Real));
+					std::memcpy(blk_ids.data() + off, cell_ids + b_begin, cnt * sizeof(PointID));
+					off += cnt;
+				}
+			}
+			unsigned int* hits = hits_buffer.data();
+
+			// 4b) For every point a of this cell, test all candidates.
 			for (unsigned int a = cell_start[e]; a < cell_start[e + 1]; a++)
 			{
 				PointID const va = cell_ids[a];
@@ -607,92 +800,96 @@ NeighborhoodSearch::query()
 					continue;
 
 				unsigned char const* act = &active[sa * n_sets];  // row of a's point set
-#ifdef CNS_AVX2_FLOAT
-				// position of a, broadcast to all 8 lanes
-				__m256 const ax = _mm256_set1_ps(cx[a]);
-				__m256 const ay = _mm256_set1_ps(cy[a]);
-				__m256 const az = _mm256_set1_ps(cz[a]);
-#else
-				Real const xa0 = cell_x[3 * a], xa1 = cell_x[3 * a + 1], xa2 = cell_x[3 * a + 2];
-#endif
+				Real const xa0 = cx[a], xa1 = cy[a], xa2 = cz[a];
 				auto& neighbors = m_point_sets[sa].m_neighbors;     // lists of a's point set
+
+				if (use_pack)
+				{
+					unsigned int n_hits;
+#if defined(CNS_AVX2_STATIC)
+					n_hits = search_cell_avx2(blk_x.data(), blk_y.data(), blk_z.data(), 0u, total_cands, xa0, xa1, xa2, r2, hits);
+#elif defined(CNS_AVX2_RUNTIME)
+					if (use_avx2)
+						n_hits = search_cell_avx2(blk_x.data(), blk_y.data(), blk_z.data(), 0u, total_cands, xa0, xa1, xa2, r2, hits);
+					else
+						n_hits = search_cell_scalar(blk_x.data(), blk_y.data(), blk_z.data(), 0u, total_cands, xa0, xa1, xa2, r2, hits);
+#else
+					n_hits = search_cell_scalar(blk_x.data(), blk_y.data(), blk_z.data(), 0u, total_cands, xa0, xa1, xa2, r2, hits);
+#endif
+					unsigned int const a_packed = self_offset + (a - cell_start[e]);
+					PointID const* bids = blk_ids.data();
+					if (n_sets == 1u)
+					{
+						auto& nb = neighbors[0][va.point_id];
+						for (unsigned int h = 0; h < n_hits; h++)
+						{
+							unsigned int const b = hits[h];
+							if (b != a_packed)
+								nb.push_back(bids[b].point_id);
+						}
+					}
+					else
+					{
+						for (unsigned int h = 0; h < n_hits; h++)
+						{
+							unsigned int const b = hits[h];
+							if (b == a_packed)
+								continue;
+							PointID const vb = bids[b];
+							if (act[vb.point_set_id])
+								neighbors[vb.point_set_id][va.point_id].push_back(vb.point_id);
+						}
+					}
+					continue;
+				}
 
 				for (unsigned int c = 0; c < n_cells; c++)
 				{
 					// 4c) Distance tests without data-dependent branches.
-					//     Only ~15% of the candidates are neighbors, so a plain
-					//     "if (l2 < r2)" would be mispredicted by the CPU very often.
-					//     Instead, the slot of every candidate is written to hits[n_hits]
-					//     and n_hits is advanced by the result of the comparison (0 or 1).
-					//     Non-neighbors are simply overwritten by the next candidate.
-					//     After the loop, hits[0 .. n_hits-1] holds exactly the candidates
-					//     within the search radius, in their original order.
-					//     (hits needs at most max_cell_size entries: after k iterations,
-					//     at most k slots have been written.)
 					unsigned int const b_begin = cell_start[cells[c]];
 					unsigned int const b_end = cell_start[cells[c] + 1];
-					unsigned int n_hits = 0;
-#ifdef CNS_AVX2_FLOAT
-					// AVX2 version of the same idea, 8 candidates per iteration:
-					//   - compute the 8 squared distances and compare them with r2,
-					//   - movemask turns the 8 comparison results into an 8-bit mask m,
-					//   - lanes past the end of the cell are cleared from m,
-					//   - for each half of m (4 bits), compress_lut gives the positions
-					//     of the hits; b + these positions are stored at hits[n_hits]
-					//     and n_hits is advanced by the number of set bits.
-					// The products and sums are computed as in the scalar loop (no FMA),
-					// so both versions find exactly the same neighbors.
-					for (unsigned int b = b_begin; b < b_end; b += 8)
-					{
-						__m256 const dx = _mm256_sub_ps(ax, _mm256_loadu_ps(cx + b));
-						__m256 const dy = _mm256_sub_ps(ay, _mm256_loadu_ps(cy + b));
-						__m256 const dz = _mm256_sub_ps(az, _mm256_loadu_ps(cz + b));
-						__m256 l2 = _mm256_mul_ps(dx, dx);
-						l2 = _mm256_add_ps(l2, _mm256_mul_ps(dy, dy));
-						l2 = _mm256_add_ps(l2, _mm256_mul_ps(dz, dz));
-						int m = _mm256_movemask_ps(_mm256_cmp_ps(l2, vr2, _CMP_LT_OQ));
-						unsigned int const rest = b_end - b;
-						if (rest < 8)
-							m &= (1 << rest) - 1;
-
-						int const lo = m & 15, hi = m >> 4;
-						__m128i idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b)),
-							_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[lo])));
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
-						n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(lo)));
-
-						idx = _mm_add_epi32(_mm_set1_epi32(static_cast<int>(b + 4)),
-							_mm_load_si128(reinterpret_cast<__m128i const*>(compress_lut[hi])));
-						_mm_storeu_si128(reinterpret_cast<__m128i*>(hits + n_hits), idx);
-						n_hits += static_cast<unsigned int>(_mm_popcnt_u32(static_cast<unsigned int>(hi)));
-					}
+					unsigned int n_hits;
+#if defined(CNS_AVX2_STATIC)
+					n_hits = search_cell_avx2(cx, cy, cz, b_begin, b_end, xa0, xa1, xa2, r2, hits);
+#elif defined(CNS_AVX2_RUNTIME)
+					if (use_avx2)
+						n_hits = search_cell_avx2(cx, cy, cz, b_begin, b_end, xa0, xa1, xa2, r2, hits);
+					else
+						n_hits = search_cell_scalar(cx, cy, cz, b_begin, b_end, xa0, xa1, xa2, r2, hits);
 #else
-					for (unsigned int b = b_begin; b < b_end; b++)
-					{
-						Real const* xb = &cell_x[3 * b];
-						Real tmp = xa0 - xb[0];
-						Real l2 = tmp * tmp;
-						tmp = xa1 - xb[1];
-						l2 += tmp * tmp;
-						tmp = xa2 - xb[2];
-						l2 += tmp * tmp;
-
-						hits[n_hits] = b;
-						n_hits += static_cast<unsigned int>(l2 < r2);
-					}
+					n_hits = search_cell_scalar(cx, cy, cz, b_begin, b_end, xa0, xa1, xa2, r2, hits);
 #endif
 
-					// 4d) Process the few hits: skip the point itself, check whether
-					//     point set sa searches in the point set of b, and append b to
-					//     the neighbor list of a. Only this thread writes to a's lists.
-					for (unsigned int h = 0; h < n_hits; h++)
+					// 4d) Process the hits: skip the point itself, check activation, and append.
+					if (n_sets == 1u)
 					{
-						unsigned int const b = hits[h];
-						if (b == a)
-							continue;
-						PointID const vb = cell_ids[b];
-						if (act[vb.point_set_id])
-							neighbors[vb.point_set_id][va.point_id].push_back(vb.point_id);
+						auto& nb = neighbors[0][va.point_id];
+						if (c == self_cell_idx)
+						{
+							for (unsigned int h = 0; h < n_hits; h++)
+							{
+								unsigned int const b = hits[h];
+								if (b != a)
+									nb.push_back(cell_ids[b].point_id);
+							}
+						}
+						else
+						{
+							for (unsigned int h = 0; h < n_hits; h++)
+								nb.push_back(cell_ids[hits[h]].point_id);
+						}
+					}
+					else
+					{
+						for (unsigned int h = 0; h < n_hits; h++)
+						{
+							unsigned int const b = hits[h];
+							if (b == a)
+								continue;
+							PointID const vb = cell_ids[b];
+							if (act[vb.point_set_id])
+								neighbors[vb.point_set_id][va.point_id].push_back(vb.point_id);
+						}
 					}
 				}
 			}

@@ -60,16 +60,14 @@ if (USE_DOUBLE_PRECISION)
 	add_definitions( -DUSE_DOUBLE)
 endif (USE_DOUBLE_PRECISION)
 
-# AVX2 version of the distance test in the neighborhood query. It is only available
-# in single precision (USE_DOUBLE_PRECISION=OFF). The library then requires a CPU
-# with AVX2 and POPCNT (Intel Haswell / AMD Excavator or newer).
-OPTION(USE_AVX2 "Use AVX2 in the neighborhood query (single precision only)" OFF)
+# AVX2 version of the distance test in the neighborhood query (single and double
+# precision). When enabled, the library requires a CPU with AVX2 and POPCNT
+# (Intel Haswell / AMD Excavator or newer). When OFF on x86-64 GCC/Clang,
+# AVX2+POPCNT is dispatched at runtime with a portable scalar fallback.
+OPTION(USE_AVX2 "Use AVX2 in the neighborhood query" OFF)
 if (USE_AVX2)
 	if (APPLE)
 		message(WARNING "USE_AVX2 is not supported on macOS. The scalar code is used.")
-	elseif (USE_DOUBLE_PRECISION)
-		message(WARNING "USE_AVX2 is only supported in single precision. "
-			"Set USE_DOUBLE_PRECISION=OFF to use it. The scalar code is used.")
 	else()
 		target_compile_definitions(CompactNSearch PRIVATE USE_AVX2)
 		if (MSVC)
@@ -87,6 +85,7 @@ endif()
 option(BUILD_DEMO "Build example of how to use this library."
 		ON)
 if(BUILD_DEMO)
+	enable_testing()
 	add_subdirectory(demo)
 endif(BUILD_DEMO)
 
